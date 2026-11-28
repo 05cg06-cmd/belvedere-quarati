@@ -18,12 +18,16 @@ from zoneinfo import ZoneInfo
 
 import bs4
 import pymupdf
-import pytesseract
+try:
+    import pytesseract
+except ImportError:
+    pytesseract = None
 import requests
 from PIL import Image
 
 BASE_URL = "https://www.cd38napoli.edu.it"
 FETCH_URL = f"{BASE_URL}/backend/fetchArticles"
+COMUNE_MENSA_URL = "https://www.comune.napoli.it/articolo_tematico/menu-refezione-scolastica/"
 HERE = Path(__file__).resolve().parent
 DATA_PATH = HERE / "data.json"
 INDEX_PATH = HERE / "index.html"
@@ -48,6 +52,16 @@ def parse_short_it_date(s: str) -> str | None:
     if not m or m.group(2) not in MONTHS_IT:
         return None
     return f"{m.group(3)}-{MONTHS_IT[m.group(2)]}-{int(m.group(1)):02d}"
+
+
+def parse_full_it_date(s: str) -> str | None:
+    m = re.search(
+        r"(\d{1,2})\s+(gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre)\s+(202[5-9])",
+        (s or "").strip().lower(),
+    )
+    if not m:
+        return None
+    return f"{m.group(3)}-{MONTHS_FULL_IT[m.group(2)]}-{int(m.group(1)):02d}"
 
 
 def classify_topic(title: str, text: str) -> str:
@@ -84,14 +98,15 @@ def extract_pdf_or_img_bytes(data: bytes, filename: str) -> tuple[str, list[str]
                 methods.add("TESTO_NATIVO")
                 parts.append(native)
             else:
-                methods.add("OCR_TESSERACT_IT")
-                pix = page.get_pixmap(dpi=200)
-                img = Image.open(io.BytesIO(pix.tobytes("png")))
-                ocr_txt = pytesseract.image_to_string(img, lang="ita").strip()
-                if ocr_txt:
-                    parts.append(ocr_txt)
+                if pytesseract is not None:
+                    methods.add("OCR_TESSERACT_IT")
+                    pix = page.get_pixmap(dpi=200)
+                    img = Image.open(io.BytesIO(pix.tobytes("png")))
+                    ocr_txt = pytesseract.image_to_string(img, lang="ita").strip()
+                    if ocr_txt:
+                        parts.append(ocr_txt)
         doc.close()
-    elif ext in {".png", ".jpg", ".jpeg"}:
+    elif ext in {".png", ".jpg", ".jpeg"} and pytesseract is not None:
         methods.add("OCR_TESSERACT_IT")
         img = Image.open(io.BytesIO(data))
         ocr_txt = pytesseract.image_to_string(img, lang="ita").strip()
@@ -276,6 +291,102 @@ def detect_calendar_events(art: dict[str, Any], all_units: list[str]) -> list[di
     return new_events
 
 
+def sync_mensa_menu(payload: dict[str, Any], session: requests.Session) -> int:
+    """Scarica i PDF ufficiali del menù mensa dal Comune di Napoli e aggiorna payload['mensa']."""
+    mensa = payload.setdefault(
+        "mensa",
+        {
+            "source_url": COMUNE_MENSA_URL,
+            "updated_at": "",
+            "notes": "",
+            "pdfs": [],
+            "days": {},
+        },
+    )
+    existing_days: dict[str, Any] = mensa.setdefault("days", {})
+    parsed_urls = {p.get("url") for p in mensa.get("pdfs", []) if p.get("url")}
+
+    try:
+        resp = session.get(COMUNE_MENSA_URL, timeout=20)
+        resp.raise_for_status()
+    except Exception as exc:
+        print(f"Avviso mensa: impossibile raggiungere Comune di Napoli ({exc})")
+        return 0
+
+    soup = bs4.BeautifulSoup(resp.text, "html.parser")
+    pdf_links: list[dict[str, str]] = []
+    seen_pdf_urls: set[str] = set()
+    for a in soup.find_all("a", href=True):
+        href = urljoin(COMUNE_MENSA_URL, a["href"])
+        if "MENU-SCUOLE-" in href.upper() and href.lower().endswith(".pdf") and href not in seen_pdf_urls:
+            seen_pdf_urls.add(href)
+            lbl = re.sub(r"\s+", " ", a.get_text(" ", strip=True)) or href.rsplit("/", 1)[-1]
+            pdf_links.append({"label": lbl, "url": href})
+
+    if not pdf_links:
+        return 0
+
+    changes = 0
+    # Controlla sempre nuovi PDF non ancora in elenco e gli ultimi 2 PDF (per eventuali rettifiche sul mese corrente)
+    recent_urls = {p["url"] for p in pdf_links[-2:]}
+    for pdf_info in pdf_links:
+        u = pdf_info["url"]
+        if u in parsed_urls and u not in recent_urls:
+            continue
+        try:
+            rp = session.get(u, timeout=25)
+            rp.raise_for_status()
+            doc = pymupdf.open(stream=rp.content, filetype="pdf")
+        except Exception as exc:
+            print(f"Avviso mensa: errore lettura {u} ({exc})")
+            continue
+
+        for page in doc:
+            tabs = page.find_tables()
+            for tab in tabs.tables:
+                rows = tab.extract()
+                if not rows:
+                    continue
+                header_menu = re.sub(r"\s+", " ", (rows[0][1] or "") if len(rows[0]) > 1 else "").strip()
+                for row in rows[1:]:
+                    if not row or len(row) < 2:
+                        continue
+                    day_raw = re.sub(r"\s+", " ", row[0] or "").strip()
+                    dish_raw = re.sub(r"\s+", " ", row[1] or "").strip()
+                    iso = parse_full_it_date(day_raw)
+                    if not iso or not dish_raw:
+                        continue
+                    dishes = [d.strip() for d in dish_raw.split(",") if d.strip()] if "," in dish_raw else [dish_raw]
+                    entry = {
+                        "date": iso,
+                        "label": day_raw,
+                        "menu_type": header_menu or "Menù Scuole Comune di Napoli",
+                        "dishes": dishes,
+                        "raw": dish_raw,
+                        "pdf_url": u,
+                    }
+                    if existing_days.get(iso) != entry:
+                        existing_days[iso] = entry
+                        changes += 1
+
+            txt = page.get_text() or ""
+            m_note = re.search(r"(N\.B\..*)", txt, re.DOTALL)
+            if m_note:
+                note_clean = re.sub(r"\s+", " ", m_note.group(1)).strip()
+                if note_clean and mensa.get("notes") != note_clean:
+                    mensa["notes"] = note_clean
+                    changes += 1
+        doc.close()
+
+    if mensa.get("pdfs") != pdf_links:
+        mensa["pdfs"] = pdf_links
+        changes += 1
+
+    if changes > 0:
+        mensa["updated_at"] = datetime.now(ZoneInfo("Europe/Rome")).strftime("%Y-%m-%d")
+    return changes
+
+
 def main() -> None:
     payload = json.loads(DATA_PATH.read_text(encoding="utf-8"))
     existing_ids = {c["art_id"] for c in payload["circulars"]}
@@ -370,9 +481,11 @@ def main() -> None:
     if today_rome > payload["calendar"]["as_of_2627"]:
         payload["calendar"]["as_of_2627"] = today_rome
 
+    mensa_changes = sync_mensa_menu(payload, session)
+
     payload["circulars"].sort(key=lambda x: (x["date"], x["art_id"]), reverse=True)
 
-    if added_circs > 0 or added_events > 0 or today_rome > "2026-11-17":
+    if added_circs > 0 or added_events > 0 or mensa_changes > 0 or today_rome > "2026-11-17":
         DATA_PATH.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         html_text = INDEX_PATH.read_text(encoding="utf-8")
         embedded_safe = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
@@ -386,7 +499,7 @@ def main() -> None:
         if count == 1:
             INDEX_PATH.write_text(updated_html, encoding="utf-8")
 
-    print(f"Sync completato: +{added_circs} circolari, +{added_events} eventi calendario (as_of={payload['calendar']['as_of_2627']}).")
+    print(f"Sync completato: +{added_circs} circolari, +{added_events} eventi calendario, {mensa_changes} aggiornamenti mensa (as_of={payload['calendar']['as_of_2627']}).")
 
 
 if __name__ == "__main__":
