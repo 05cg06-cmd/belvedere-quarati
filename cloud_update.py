@@ -23,7 +23,9 @@ try:
 except ImportError:
     pytesseract = None
 import requests
+from requests.adapters import HTTPAdapter
 from PIL import Image
+from urllib3.util.retry import Retry
 
 BASE_URL = "https://www.cd38napoli.edu.it"
 FETCH_URL = f"{BASE_URL}/backend/fetchArticles"
@@ -395,11 +397,24 @@ def main() -> None:
 
     session = requests.Session()
     session.headers.update({"User-Agent": "BelvederePWA-CloudSync/1.0"})
+    retry_cfg = Retry(
+        total=3,
+        backoff_factor=2,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET", "POST"],
+    )
+    adapter = HTTPAdapter(max_retries=retry_cfg)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
 
     candidates: list[dict[str, Any]] = []
     for page in (1, 2):
-        r = session.post(FETCH_URL, json={"page": page, "slug": "le-circolari", "ammTrasp": "0"}, timeout=20)
-        r.raise_for_status()
+        try:
+            r = session.post(FETCH_URL, json={"page": page, "slug": "le-circolari", "ammTrasp": "0"}, timeout=30)
+            r.raise_for_status()
+        except requests.RequestException as exc:
+            print(f"Avviso circolari: errore temporaneo pagina {page} ({exc})")
+            continue
         soup = bs4.BeautifulSoup(r.text, "html.parser")
         for a in soup.find_all("a", class_="read-more", href=True):
             url = urljoin(BASE_URL, a["href"])
@@ -422,8 +437,12 @@ def main() -> None:
     added_events = 0
 
     for item in candidates:
-        rd = session.get(item["url"], timeout=25)
-        rd.raise_for_status()
+        try:
+            rd = session.get(item["url"], timeout=30)
+            rd.raise_for_status()
+        except requests.RequestException as exc:
+            print(f"Avviso circolari: errore lettura art. {item['art_id']} ({exc})")
+            continue
         sd = bs4.BeautifulSoup(rd.text, "html.parser")
         h1 = sd.find("h1")
         if h1 and h1.get_text(strip=True):
